@@ -1,0 +1,112 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: RDS Proxy for Aurora PostgreSQL experiment.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rds-proxy-lab
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  AuroraClusterIdentifier:
+    Type: String
+  DatabaseSecretArn:
+    Type: String
+  DbPort:
+    Type: Number
+    Default: 5432
+  AppSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group allowed to access the proxy.
+  DbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group attached to Aurora.
+  ProxyIdleClientTimeout:
+    Type: Number
+    Default: 1800
+  RequireTLS:
+    Type: String
+    Default: true
+    AllowedValues:
+      - true
+      - false
+
+Resources:
+  ProxyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: rds.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-db-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecretArn
+
+  ProxySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for RDS Proxy
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref DbPort
+          ToPort: !Ref DbPort
+          SourceSecurityGroupId: !Ref AppSecurityGroupId
+
+  DbIngressFromProxy:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbSecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref DbPort
+      ToPort: !Ref DbPort
+      SourceSecurityGroupId: !Ref ProxySecurityGroup
+
+  Proxy:
+    Type: AWS::RDS::DBProxy
+    Properties:
+      Auth:
+        - AuthScheme: SECRETS
+          ClientPasswordAuthType: POSTGRES_SCRAM_SHA_256
+          IAMAuth: DISABLED
+          SecretArn: !Ref DatabaseSecretArn
+      DBProxyName: !Sub ${ProjectName}-proxy
+      DebugLogging: true
+      EngineFamily: POSTGRESQL
+      IdleClientTimeout: !Ref ProxyIdleClientTimeout
+      RequireTLS: !Ref RequireTLS
+      RoleArn: !GetAtt ProxyRole.Arn
+      VpcSecurityGroupIds:
+        - !Ref ProxySecurityGroup
+      VpcSubnetIds: !Ref PrivateSubnetIds
+
+  DefaultTargetGroup:
+    Type: AWS::RDS::DBProxyTargetGroup
+    Properties:
+      DBProxyName: !Ref Proxy
+      TargetGroupName: default
+      DBClusterIdentifiers:
+        - !Ref AuroraClusterIdentifier
+      ConnectionPoolConfigurationInfo:
+        MaxConnectionsPercent: 100
+        MaxIdleConnectionsPercent: 50
+        ConnectionBorrowTimeout: 120
+
+Outputs:
+  ProxyEndpoint:
+    Value: !GetAtt Proxy.Endpoint
+  ProxyArn:
+    Value: !GetAtt Proxy.DBProxyArn
+  ProxySecurityGroupId:
+    Value: !Ref ProxySecurityGroup

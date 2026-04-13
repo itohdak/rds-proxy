@@ -1,0 +1,294 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: ECS Fargate stack for lib/pq and RDS Proxy performance experiments.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rds-proxy-lab
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  AssignPublicIp:
+    Type: String
+    Default: ENABLED
+    AllowedValues:
+      - ENABLED
+      - DISABLED
+  AppImageUri:
+    Type: String
+    Description: ECR image URI for the Go sample app.
+  DatabaseSecretArn:
+    Type: String
+    Description: Secrets Manager secret ARN holding username/password/json.
+  DbHost:
+    Type: String
+    Description: Direct Aurora or writer endpoint hostname.
+  ProxyHost:
+    Type: String
+    Default: ""
+    Description: RDS Proxy endpoint hostname. Leave empty to use direct DB connection.
+  DbPort:
+    Type: Number
+    Default: 5432
+  DatabaseName:
+    Type: String
+    Default: postgres
+  DbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group attached to Aurora/RDS Proxy.
+  DesiredCount:
+    Type: Number
+    Default: 1
+  Cpu:
+    Type: Number
+    Default: 512
+  Memory:
+    Type: Number
+    Default: 1024
+  Workers:
+    Type: Number
+    Default: 16
+  Qps:
+    Type: Number
+    Default: 0
+  Duration:
+    Type: String
+    Default: 10m
+  QueryMode:
+    Type: String
+    Default: simple
+    AllowedValues:
+      - simple
+      - prepare
+  Statement:
+    Type: String
+    Default: ""
+  MaxOpenConns:
+    Type: Number
+    Default: 64
+  MaxIdleConns:
+    Type: Number
+    Default: 64
+  ConnMaxLifetime:
+    Type: String
+    Default: 0s
+  ConnMaxIdleTime:
+    Type: String
+    Default: 0s
+  AppMode:
+    Type: String
+    Default: load
+    AllowedValues:
+      - load
+      - init
+      - seed
+  TenantCount:
+    Type: Number
+    Default: 8
+  CustomersPerTenant:
+    Type: Number
+    Default: 2000
+  OrdersPerCustomer:
+    Type: Number
+    Default: 40
+  ItemsPerOrder:
+    Type: Number
+    Default: 4
+  CustomerWindow:
+    Type: Number
+    Default: 250
+  RecentWindow:
+    Type: String
+    Default: 720h
+  RecentOrderLimit:
+    Type: Number
+    Default: 400
+  ResultLimit:
+    Type: Number
+    Default: 50
+  MinTier:
+    Type: Number
+    Default: 2
+  SeedTruncate:
+    Type: String
+    Default: false
+    AllowedValues:
+      - true
+      - false
+
+Conditions:
+  UseProxy: !Not [!Equals [!Ref ProxyHost, ""]]
+
+Resources:
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${ProjectName}
+      RetentionInDays: 14
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${ProjectName}-cluster
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Access from ECS task to Aurora or RDS Proxy
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  DbIngressFromApp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbSecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref DbPort
+      ToPort: !Ref DbPort
+      SourceSecurityGroupId: !Ref AppSecurityGroup
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-db-secret-for-ecs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecretArn
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-task
+      Cpu: !Ref Cpu
+      Memory: !Ref Memory
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: app
+          Image: !Ref AppImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+          Secrets:
+            - Name: DB_USERNAME
+              ValueFrom: !Sub "${DatabaseSecretArn}:username::"
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub "${DatabaseSecretArn}:password::"
+          Environment:
+            - Name: APP_MODE
+              Value: !Ref AppMode
+            - Name: DB_HOST
+              Value: !If [UseProxy, !Ref ProxyHost, !Ref DbHost]
+            - Name: DB_PORT
+              Value: !Ref DbPort
+            - Name: DB_NAME
+              Value: !Ref DatabaseName
+            - Name: DB_SSLMODE
+              Value: require
+            - Name: DB_APP_NAME
+              Value: !Sub ${ProjectName}-${QueryMode}
+            - Name: WORKERS
+              Value: !Ref Workers
+            - Name: QPS
+              Value: !Ref Qps
+            - Name: DURATION
+              Value: !Ref Duration
+            - Name: QUERY_MODE
+              Value: !Ref QueryMode
+            - Name: STATEMENT
+              Value: !Ref Statement
+            - Name: MAX_OPEN_CONNS
+              Value: !Ref MaxOpenConns
+            - Name: MAX_IDLE_CONNS
+              Value: !Ref MaxIdleConns
+            - Name: CONN_MAX_LIFETIME
+              Value: !Ref ConnMaxLifetime
+            - Name: CONN_MAX_IDLE_TIME
+              Value: !Ref ConnMaxIdleTime
+            - Name: TENANT_COUNT
+              Value: !Ref TenantCount
+            - Name: CUSTOMERS_PER_TENANT
+              Value: !Ref CustomersPerTenant
+            - Name: ORDERS_PER_CUSTOMER
+              Value: !Ref OrdersPerCustomer
+            - Name: ITEMS_PER_ORDER
+              Value: !Ref ItemsPerOrder
+            - Name: CUSTOMER_WINDOW
+              Value: !Ref CustomerWindow
+            - Name: RECENT_WINDOW
+              Value: !Ref RecentWindow
+            - Name: RECENT_ORDER_LIMIT
+              Value: !Ref RecentOrderLimit
+            - Name: RESULT_LIMIT
+              Value: !Ref ResultLimit
+            - Name: MIN_TIER
+              Value: !Ref MinTier
+            - Name: SEED_TRUNCATE
+              Value: !Ref SeedTruncate
+            - Name: REPORT_INTERVAL
+              Value: 5s
+
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${ProjectName}-svc
+      Cluster: !Ref Cluster
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref AssignPublicIp
+          SecurityGroups:
+            - !Ref AppSecurityGroup
+          Subnets: !Ref PrivateSubnetIds
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  LogGroupName:
+    Value: !Ref LogGroup
+  TaskDefinitionArn:
+    Value: !Ref TaskDefinition
+  AppSecurityGroupId:
+    Value: !Ref AppSecurityGroup

@@ -1,0 +1,121 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Aurora PostgreSQL for RDS Proxy experiments.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rds-proxy-lab
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  DbName:
+    Type: String
+    Default: app
+  MasterUsername:
+    Type: String
+    Default: appuser
+  EngineVersion:
+    Type: String
+    Default: "16.4"
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.medium
+  PubliclyAccessible:
+    Type: String
+    Default: true
+    AllowedValues:
+      - true
+      - false
+  EnablePerformanceInsights:
+    Type: String
+    Default: true
+    AllowedValues:
+      - true
+      - false
+  PerformanceInsightsRetentionPeriod:
+    Type: Number
+    Default: 7
+
+Resources:
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${ProjectName}/database
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${MasterUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Aurora PostgreSQL access for RDS Proxy lab
+      VpcId: !Ref VpcId
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnets for Aurora PostgreSQL
+      SubnetIds: !Ref SubnetIds
+
+  DbClusterParameterGroup:
+    Type: AWS::RDS::DBClusterParameterGroup
+    Properties:
+      Description: Cluster parameter group for RDS Proxy lab
+      Family: aurora-postgresql16
+      Parameters:
+        shared_preload_libraries: pg_stat_statements
+        pg_stat_statements.max: "10000"
+        pg_stat_statements.track: all
+        pg_stat_statements.track_utility: "1"
+        track_activity_query_size: "16384"
+
+  DbInstanceParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: Instance parameter group for RDS Proxy lab
+      Family: aurora-postgresql16
+      Parameters:
+        log_min_duration_statement: "1000"
+
+  DbCluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      Engine: aurora-postgresql
+      EngineVersion: !Ref EngineVersion
+      DBClusterIdentifier: !Sub ${ProjectName}-cluster
+      DatabaseName: !Ref DbName
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DatabaseSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DatabaseSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBClusterParameterGroupName: !Ref DbClusterParameterGroup
+      VpcSecurityGroupIds:
+        - !Ref DbSecurityGroup
+      StorageEncrypted: true
+      BackupRetentionPeriod: 1
+
+  DbInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBClusterIdentifier: !Ref DbCluster
+      DBInstanceClass: !Ref DbInstanceClass
+      DBInstanceIdentifier: !Sub ${ProjectName}-instance-1
+      DBParameterGroupName: !Ref DbInstanceParameterGroup
+      Engine: aurora-postgresql
+      EnablePerformanceInsights: !Ref EnablePerformanceInsights
+      PerformanceInsightsRetentionPeriod: !Ref PerformanceInsightsRetentionPeriod
+      PubliclyAccessible: !Ref PubliclyAccessible
+
+Outputs:
+  ClusterIdentifier:
+    Value: !Ref DbCluster
+  WriterEndpoint:
+    Value: !GetAtt DbCluster.Endpoint.Address
+  ReaderEndpoint:
+    Value: !GetAtt DbCluster.ReadEndpoint.Address
+  DatabaseSecretArn:
+    Value: !Ref DatabaseSecret
+  DbSecurityGroupId:
+    Value: !Ref DbSecurityGroup
